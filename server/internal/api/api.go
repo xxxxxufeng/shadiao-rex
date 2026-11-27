@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -364,7 +365,7 @@ func (s *server) show(ctx context.Context, id string) (upstream.Show, error) {
 
 var errNotFound = errors.New("not found")
 
-func (s *server) episodeList(ctx context.Context, id string) ([]upstream.Episode, error) {
+func (s *server) episodeList(ctx context.Context, id string, finished bool) ([]upstream.Episode, error) {
 	s.mu.Lock()
 	c, ok := s.episodes[id]
 	s.mu.Unlock()
@@ -375,8 +376,12 @@ func (s *server) episodeList(ctx context.Context, id string) ([]upstream.Episode
 	if err != nil {
 		return nil, err
 	}
+	ttl := 30 * time.Minute
+	if finished {
+		ttl = 6 * time.Hour
+	}
 	s.mu.Lock()
-	s.episodes[id] = cached[[]upstream.Episode]{eps, s.now().Add(10 * time.Minute)}
+	s.episodes[id] = cached[[]upstream.Episode]{eps, s.now().Add(ttl)}
 	s.mu.Unlock()
 	return eps, nil
 }
@@ -406,7 +411,7 @@ func (s *server) series(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.Observe(sh)
-	eps, err := s.episodeList(r.Context(), id)
+	eps, err := s.episodeList(r.Context(), id, sh.Finished)
 	if err != nil {
 		fail(w, err)
 		return
@@ -421,24 +426,47 @@ func (s *server) series(w http.ResponseWriter, r *http.Request) {
 		u := fmt.Sprintf("%s/play/%s/%d.mp4?q=%s&t=%s", base, id, e.No, q, url.QueryEscape(u.token))
 		out.EpisodeList = append(out.EpisodeList, EpisodeDTO{No: e.No, Title: e.Title, Duration: e.DurationSec, URL: u})
 	}
-	if relIDs, err := s.Up.Related(r.Context(), id); err == nil {
-		if rel, styled, err := s.showsByID(r.Context(), relIDs); err == nil && styled {
-			for _, rs := range rel {
-				if rs.ID != id && pool.Keep(rs) && !h.Excluded(rs.ID) {
-					out.Related = append(out.Related, s.dto(h, rs))
-				}
-			}
-		}
-	}
-	if len(out.Related) == 0 {
-		// anonymous devices get a generic "更多好剧" list; fall back to the pool
-		for _, rs := range s.Pool.List("hot", h.Excluded, 1, 11) {
-			if rs.ID != id && len(out.Related) < 10 {
-				out.Related = append(out.Related, s.dto(h, rs))
-			}
-		}
+	// Anonymous upstream SeriesRecommend only returns a generic non-沙雕 feed
+	// and adds 1-7s of serial upstream calls before falling back to the pool.
+	// Pick related shows directly from the verified 沙雕 pool by shared tags + heat.
+	for _, rs := range s.relatedFromPool(sh, h.Excluded, 10) {
+		out.Related = append(out.Related, s.dto(h, rs))
 	}
 	writeJSON(w, out)
+}
+
+func (s *server) relatedFromPool(sh upstream.Show, exclude func(string) bool, limit int) []upstream.Show {
+	tags := map[string]bool{}
+	for _, t := range sh.Tags {
+		if t != "" && t != "沙雕" && t != "表情包" {
+			tags[t] = true
+		}
+	}
+	candidates := s.Pool.List("hot", func(id string) bool {
+		return id == sh.ID || (exclude != nil && exclude(id))
+	}, 1, s.Pool.Len()+1)
+	if len(tags) > 0 && len(candidates) > 1 {
+		overlap := func(c upstream.Show) int {
+			n := 0
+			for _, t := range c.Tags {
+				if tags[t] {
+					n++
+				}
+			}
+			return n
+		}
+		sort.SliceStable(candidates, func(i, j int) bool {
+			oi, oj := overlap(candidates[i]), overlap(candidates[j])
+			if oi != oj {
+				return oi > oj
+			}
+			return candidates[i].Heat > candidates[j].Heat
+		})
+	}
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	return candidates
 }
 
 func (s *server) history(w http.ResponseWriter, r *http.Request) {

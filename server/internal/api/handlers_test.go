@@ -202,3 +202,29 @@ func TestSearchAndSeriesUnstyledFallback(t *testing.T) {
 		t.Fatalf("series %+v", ser)
 	}
 }
+
+func TestSeriesSingleUpstreamCallAndTagRelated(t *testing.T) {
+	e := newEnv(t)
+	e.f.ShowsBy["1005"] = show("1005", "搞笑新剧", 10, true, 5, "搞笑", "沙雕")
+	e.f.Search["沙雕"] = [][]string{{"1001", "1002", "1003", "1004", "1005"}}
+	if err := e.pool.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	e.f.Calls = 0
+
+	// First detail request for a pooled show makes only 1 upstream call (Episodes),
+	// skipping Related/Shows completely, and ranks shared-tag shows first.
+	ser := decode[SeriesDTO](t, e.get(t, "/api/series/1001"))
+	if e.f.Calls != 1 {
+		t.Fatalf("expected 1 upstream call, got %d", e.f.Calls)
+	}
+	if len(ser.Related) != 2 || ser.Related[0].ID != "1005" || ser.Related[1].ID != "1002" {
+		t.Fatalf("expected shared-tag 1005 before higher-heat 1002, got %+v", ser.Related)
+	}
+
+	// Second detail request is completely cached (0 upstream calls).
+	_ = decode[SeriesDTO](t, e.get(t, "/api/series/1001"))
+	if e.f.Calls != 1 {
+		t.Fatalf("expected cached 0 extra calls, got %d total", e.f.Calls)
+	}
+}

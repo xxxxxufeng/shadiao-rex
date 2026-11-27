@@ -182,7 +182,7 @@ func (s *server) play(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ctx := r.Context()
-	eps, err := s.episodeList(ctx, id)
+	eps, err := s.episodeList(ctx, id, false)
 	if err != nil {
 		fail(w, err)
 		return
