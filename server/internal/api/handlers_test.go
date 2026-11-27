@@ -168,3 +168,37 @@ func TestSearchIncludesPoolMatches(t *testing.T) {
 		t.Fatalf("page 2 %+v", got)
 	}
 }
+
+func TestSearchAndSeriesUnstyledFallback(t *testing.T) {
+	e := newEnv(t)
+	e.f.NoStyle = true
+	e.f.Eps["1003"] = e.f.Eps["1001"]
+
+	// Search still succeeds without style tags, keeping pool matches first and
+	// upstream non-AI results, while still excluding AI shows.
+	w := e.get(t, "/api/search?q=%E6%B2%99%E9%9B%95")
+	if w.Code != 200 {
+		t.Fatalf("search status %d: %s", w.Code, w.Body.String())
+	}
+	got := decode[[]ShowDTO](t, w)
+	var ids []string
+	for _, s := range got {
+		ids = append(ids, s.ID)
+		if s.ID == "1004" {
+			t.Fatal("AI show leaked into unstyled search results")
+		}
+	}
+	if len(ids) != 3 || ids[0] != "1001" || ids[1] != "1002" || ids[2] != "1003" {
+		t.Fatalf("got ids %v", ids)
+	}
+
+	// Opening a search result outside the pool also works and falls back to pool for related.
+	sw := e.get(t, "/api/series/1003")
+	if sw.Code != 200 {
+		t.Fatalf("series status %d: %s", sw.Code, sw.Body.String())
+	}
+	ser := decode[SeriesDTO](t, sw)
+	if ser.ID != "1003" || len(ser.Related) == 0 {
+		t.Fatalf("series %+v", ser)
+	}
+}

@@ -104,12 +104,17 @@ type server struct {
 	now func() time.Time
 
 	mu       sync.Mutex
-	shows    map[string]cached[upstream.Show]
+	shows    map[string]cached[cachedShow]
 	episodes map[string]cached[[]upstream.Episode]
 	cursors  map[string]string // search q + "\x00" + page -> upstream cursor
 	plays    map[string]*upstream.Play
 	layouts  *layoutCache
 	cache    *diskCache // nil when disabled
+}
+
+type cachedShow struct {
+	show   upstream.Show
+	styled bool
 }
 
 type cached[T any] struct {
@@ -119,7 +124,7 @@ type cached[T any] struct {
 
 func NewMux(d Deps) *http.ServeMux {
 	s := &server{Deps: d, now: time.Now,
-		shows: map[string]cached[upstream.Show]{}, episodes: map[string]cached[[]upstream.Episode]{},
+		shows: map[string]cached[cachedShow]{}, episodes: map[string]cached[[]upstream.Episode]{},
 		cursors: map[string]string{}, plays: map[string]*upstream.Play{}, layouts: newLayoutCache(32)}
 	if d.Cfg.DataDir != "" && d.Cfg.CacheMB > 0 {
 		s.cache = newDiskCache(filepath.Join(d.Cfg.DataDir, "cache"), int64(d.Cfg.CacheMB)<<20)
@@ -218,12 +223,13 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	seen := map[string]bool{}
 	if page == 1 {
 		// the pool is searched locally too: upstream results for theme words are mostly 3D
+		qLower := strings.ToLower(q)
 		inPool := func(sh upstream.Show) bool {
-			if strings.Contains(sh.Title, q) {
+			if strings.Contains(strings.ToLower(sh.Title), qLower) || strings.Contains(strings.ToLower(sh.Description), qLower) {
 				return true
 			}
 			for _, t := range sh.Tags {
-				if strings.Contains(t, q) {
+				if strings.Contains(strings.ToLower(t), qLower) {
 					return true
 				}
 			}
@@ -243,16 +249,27 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	shows, err := s.showsByID(r.Context(), ids)
+	shows, styled, err := s.showsByID(r.Context(), ids)
 	if err != nil {
+		if len(out) > 0 {
+			writeJSON(w, out)
+			return
+		}
 		fail(w, err)
 		return
 	}
 	for _, sh := range shows {
-		if !seen[sh.ID] && !h.Excluded(sh.ID) && pool.Keep(sh) {
-			seen[sh.ID] = true
-			out = append(out, s.dto(h, sh))
+		if seen[sh.ID] || h.Excluded(sh.ID) {
+			continue
 		}
+		if styled && !pool.Keep(sh) {
+			continue
+		}
+		if !styled && pool.IsAI(sh) {
+			continue
+		}
+		seen[sh.ID] = true
+		out = append(out, s.dto(h, sh))
 	}
 	writeJSON(w, out)
 }
@@ -287,15 +304,21 @@ func (s *server) searchPage(ctx context.Context, q string, page int) ([]string, 
 }
 
 // showsByID returns shows in id order, from the pool, a 30-minute cache, or upstream.
-func (s *server) showsByID(ctx context.Context, ids []string) ([]upstream.Show, error) {
+// styled is false when upstream currently serves no style tags (ErrNoStyledDevice)
+// and unstyled details were fetched instead.
+func (s *server) showsByID(ctx context.Context, ids []string) ([]upstream.Show, bool, error) {
 	found := map[string]upstream.Show{}
+	styled := true
 	var missing []string
 	s.mu.Lock()
 	for _, id := range ids {
 		if sh, ok := s.Pool.Get(id); ok {
 			found[id] = sh
 		} else if c, ok := s.shows[id]; ok && s.now().Before(c.until) {
-			found[id] = c.v
+			found[id] = c.v.show
+			if !c.v.styled {
+				styled = false
+			}
 		} else {
 			missing = append(missing, id)
 		}
@@ -303,13 +326,19 @@ func (s *server) showsByID(ctx context.Context, ids []string) ([]upstream.Show, 
 	s.mu.Unlock()
 	if len(missing) > 0 {
 		got, err := s.Up.Shows(ctx, missing)
+		gotStyled := true
+		if errors.Is(err, upstream.ErrNoStyledDevice) {
+			gotStyled = false
+			styled = false
+			got, err = s.Up.ShowsUnstyled(ctx, missing)
+		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		s.mu.Lock()
 		for _, sh := range got {
 			found[sh.ID] = sh
-			s.shows[sh.ID] = cached[upstream.Show]{sh, s.now().Add(30 * time.Minute)}
+			s.shows[sh.ID] = cached[cachedShow]{cachedShow{show: sh, styled: gotStyled}, s.now().Add(30 * time.Minute)}
 		}
 		s.mu.Unlock()
 	}
@@ -319,11 +348,11 @@ func (s *server) showsByID(ctx context.Context, ids []string) ([]upstream.Show, 
 			out = append(out, sh)
 		}
 	}
-	return out, nil
+	return out, styled, nil
 }
 
 func (s *server) show(ctx context.Context, id string) (upstream.Show, error) {
-	got, err := s.showsByID(ctx, []string{id})
+	got, _, err := s.showsByID(ctx, []string{id})
 	if err != nil {
 		return upstream.Show{}, err
 	}
@@ -393,7 +422,7 @@ func (s *server) series(w http.ResponseWriter, r *http.Request) {
 		out.EpisodeList = append(out.EpisodeList, EpisodeDTO{No: e.No, Title: e.Title, Duration: e.DurationSec, URL: u})
 	}
 	if relIDs, err := s.Up.Related(r.Context(), id); err == nil {
-		if rel, err := s.showsByID(r.Context(), relIDs); err == nil {
+		if rel, styled, err := s.showsByID(r.Context(), relIDs); err == nil && styled {
 			for _, rs := range rel {
 				if rs.ID != id && pool.Keep(rs) && !h.Excluded(rs.ID) {
 					out.Related = append(out.Related, s.dto(h, rs))

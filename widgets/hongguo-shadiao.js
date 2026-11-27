@@ -1,12 +1,11 @@
 WidgetMetadata = {
   id: "xufeng.hongguo.shadiao",
   title: "沙雕漫剧",
-  version: "1.2.9",
+  version: "1.3.0",
   requiredVersion: "0.0.1",
   description: "热门、最新、分类、搜索、播放记录，看完不再推荐，不含 AI 剧",
   author: "xufeng",
   site: "https://github.com/xxxxxufeng/shadiao-rex",
-  icon: "https://raw.githubusercontent.com/xxxxxufeng/shadiao-rex/main/icon.png",
   iconurl: "https://raw.githubusercontent.com/xxxxxufeng/shadiao-rex/main/icon.png", // rex reads this key
   detailCacheDuration: 60,
   globalParams: [
@@ -183,8 +182,10 @@ WidgetMetadata = {
     },
   ],
   search: {
+    id: "search",
     title: "搜索",
     functionName: "search",
+    cacheDuration: 0,
     params: [
       { name: "keyword", title: "关键词", type: "input" },
       { name: "page", title: "页码", type: "page" },
@@ -299,7 +300,7 @@ async function loadHistory(params = {}) {
 async function search(params = {}) {
   try {
     const conf = hgConfig(params);
-    const keyword = String(params.keyword || "").trim();
+    const keyword = String(params.keyword || params.query || "").trim();
     if (!keyword) return [];
     const data = await hgGet(conf, "/api/search", { q: keyword, page: Number(params.page || 1) });
     return data.map((s) => hgItem(s));
